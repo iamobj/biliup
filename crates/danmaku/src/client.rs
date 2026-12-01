@@ -28,29 +28,8 @@ use crate::message::DanmakuEvent;
 use crate::output::xml::{XmlWriter, XmlWriterConfig};
 use crate::protocols::{
     ConnectionInfo, ConnectionTransport, DecodeResult, HeartbeatData, Platform, PlatformContext,
-    RegistrationData, create_platform,
+    RecordingDecodeResult, RegistrationData, create_platform,
 };
-
-/// 捕获平台解码器的 panic，降级为解码错误：
-/// 录制任务在 tokio::spawn 中运行，panic 会直接杀死任务且没有任何
-/// 重启机制，一条畸形消息就会让弹幕录制静默永久停止。
-fn decode_message_guarded(
-    platform: &dyn Platform,
-    data: &[u8],
-    platform_name: &str,
-) -> Result<DecodeResult> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        platform.decode_message(data)
-    }))
-    .unwrap_or_else(|_| {
-        error!(
-            "{}: decoder panicked on a {}-byte message, skipping it",
-            platform_name,
-            data.len()
-        );
-        Err(DanmakuError::Decode("decoder panicked".to_string()))
-    })
-}
 
 /// Configuration for the danmaku recorder.
 #[derive(Debug, Clone)]
@@ -65,6 +44,8 @@ pub struct RecorderConfig {
     pub save_raw: bool,
     /// Whether to save detailed info.
     pub save_detail: bool,
+    /// Trusted XML fragment to embed in the finished recording.
+    pub xml_preview: Option<&'static [u8]>,
     /// Optional live tee: every decoded event is also `send` to this broadcast channel
     /// (best effort — no subscribers or a full ring just drops the copy). Used by the
     /// web UI's live preview to overlay danmaku; never affects the XML recording.
@@ -80,6 +61,7 @@ impl RecorderConfig {
             context: PlatformContext::new(),
             save_raw: false,
             save_detail: false,
+            xml_preview: None,
             live_tx: None,
         }
     }
@@ -105,6 +87,12 @@ impl RecorderConfig {
     /// Enable detailed info saving.
     pub fn with_detail(mut self, save_detail: bool) -> Self {
         self.save_detail = save_detail;
+        self
+    }
+
+    /// Embed the browser preview in each finished XML file.
+    pub fn with_xml_preview(mut self, xml_preview: Option<&'static [u8]>) -> Self {
+        self.xml_preview = xml_preview;
         self
     }
 }
@@ -219,6 +207,55 @@ impl DanmakuRecorder {
         }
     }
 
+    /// Catch malformed input that would otherwise terminate the recorder task.
+    fn decode_message_guarded(&self, data: &[u8]) -> Result<RecordingDecodeResult> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.platform.decode_recording_message(
+                data,
+                self.config.save_detail,
+                self.config.save_raw,
+            )
+        }))
+        .unwrap_or_else(|_| {
+            error!(
+                "{}: decoder panicked on a {}-byte message, skipping it",
+                self.platform.name(),
+                data.len()
+            );
+            Err(DanmakuError::Decode("decoder panicked".to_string()))
+        })
+    }
+
+    fn write_decoded(
+        &self,
+        result: RecordingDecodeResult,
+        xml_writer: &mut Option<XmlWriter>,
+    ) -> DecodeResult {
+        let RecordingDecodeResult {
+            mut decoded,
+            notifications,
+        } = result;
+        for event in decoded.events.drain(..) {
+            self.emit_live(&event);
+            if let Some(writer) = xml_writer.as_mut()
+                && let Err(e) = writer.write_event(&event)
+            {
+                warn!("Failed to write event: {}", e);
+            }
+        }
+        for notification in notifications {
+            if let Some(event) = &notification.event {
+                self.emit_live(event);
+            }
+            if let Some(writer) = xml_writer.as_mut()
+                && let Err(e) = writer.write_bilibili_notification(&notification)
+            {
+                warn!("Failed to write event: {}", e);
+            }
+        }
+        decoded
+    }
+
     /// Start recording in a background task.
     ///
     /// Returns a handle that can be used to control the recorder.
@@ -259,6 +296,7 @@ impl DanmakuRecorder {
         let xml_config = XmlWriterConfig {
             save_raw: self.config.save_raw,
             save_detail: self.config.save_detail,
+            xml_preview: self.config.xml_preview,
             save_interval: if self.config.save_raw { 300 } else { 10 },
         };
 
@@ -548,18 +586,10 @@ impl DanmakuRecorder {
                             };
 
                             // Decode message
-                            match decode_message_guarded(self.platform.as_ref(), &data, platform_name) {
+                            match self.decode_message_guarded(&data) {
                                 Ok(result) => {
                                     consecutive_decode_errors = 0;
-                                    // Write decoded events
-                                    for event in result.events {
-                                        self.emit_live(&event);
-                                        if let Some(xml_writer) = xml_writer.as_mut()
-                                            && let Err(e) = xml_writer.write_event(&event)
-                                        {
-                                            warn!("Failed to write event: {}", e);
-                                        }
-                                    }
+                                    let result = self.write_decoded(result, xml_writer);
 
                                     // Send ack if needed
                                     if let Some(ack) = result.ack {
@@ -680,17 +710,10 @@ impl DanmakuRecorder {
 
                 frame = frame_reader.read_frame(&mut tcp_reader) => {
                     let frame = frame?;
-                    match decode_message_guarded(self.platform.as_ref(), &frame, platform_name) {
+                    match self.decode_message_guarded(&frame) {
                         Ok(result) => {
                             consecutive_decode_errors = 0;
-                            for event in result.events {
-                                self.emit_live(&event);
-                                if let Some(xml_writer) = xml_writer.as_mut()
-                                    && let Err(e) = xml_writer.write_event(&event)
-                                {
-                                    warn!("Failed to write event: {}", e);
-                                }
-                            }
+                            let result = self.write_decoded(result, xml_writer);
 
                             if let Some(ack) = result.ack {
                                 tcp_writer.write_all(&ack).await?;

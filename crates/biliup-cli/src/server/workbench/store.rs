@@ -550,6 +550,7 @@ pub struct SessionListRow {
     pub ended_at: Option<i64>,
     pub retain_until: Option<i64>,
     pub segment_count: i64,
+    pub poster_ms: Option<i64>,
     pub bytes: i64,
     /// 可读分段在时间轴上的最远位置（正在写的分段按开段位置算）。
     pub end_ms: i64,
@@ -562,6 +563,8 @@ fn session_list_select() -> String {
              (SELECT tail.ended_at FROM session_group_members t JOIN stream_sessions tail ON tail.id=t.source_session_id
               WHERE t.group_session_id=s.id ORDER BY t.ordinal DESC LIMIT 1) ELSE s.ended_at END AS ended_at,s.retain_until,
             COUNT(g.id) AS segment_count,
+            MIN(CASE WHEN g.end_ms > g.start_ms THEN COALESCE(m.offset_ms,0) + g.start_ms +
+                CASE WHEN g.end_ms-g.start_ms > 1000 THEN 1000 ELSE 0 END END) AS poster_ms,
             COALESCE(SUM(g.bytes), 0) AS bytes,
             COALESCE(MAX(COALESCE(g.end_ms,g.start_ms)+COALESCE(m.offset_ms,0)),0) AS end_ms
          FROM stream_sessions s
@@ -754,8 +757,7 @@ pub async fn replayable_segment_files(pool: &ConnectionPool) -> sqlx::Result<Vec
     .await
 }
 
-/// 按文件名索引 `dir` 下的分段文件：相对路径只认不带目录的（`a.flv`、`./a.flv`），绝对路径只认上级就是
-/// `dir` 的。同名的取最后登记的那一段。
+/// 按文件名索引录像目录的直接子项；历史相对路径以进程工作目录为基准。
 pub fn segment_files_in_dir(
     files: Vec<SegmentFile>,
     dir: Option<&Path>,
@@ -767,11 +769,13 @@ pub fn segment_files_in_dir(
             continue;
         };
         let parent = path.parent().unwrap_or(Path::new(""));
-        let here = if path.is_absolute() {
-            dir.is_some_and(|dir| parent == dir)
+        let base = if parent.as_os_str().is_empty() {
+            Path::new(".")
         } else {
-            parent.as_os_str().is_empty() || parent == Path::new(".")
+            parent
         };
+        let here =
+            dir.is_some_and(|dir| std::path::absolute(base).is_ok_and(|parent| parent == dir));
         if here {
             by_name.insert(name.to_string(), file);
         }

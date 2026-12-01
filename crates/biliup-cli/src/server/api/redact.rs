@@ -10,6 +10,7 @@ use serde_json::Value;
 /// Fleet 也只下发这些字段（D11），名单外的键只留在各节点本地。
 pub const VISIBLE_CONFIG_KEYS: &[&str] = &[
     "downloader",
+    "recording_dir",
     "sync_save_dir",
     "ffmpeg_path",
     "render_fonts_dir",
@@ -58,6 +59,7 @@ pub const VISIBLE_CONFIG_KEYS: &[&str] = &[
     "bilibili_danmaku",
     "bilibili_danmaku_detail",
     "bilibili_danmaku_raw",
+    "bilibili_danmaku_preview",
     "bili_protocol",
     "bili_cdn",
     "bili_force_source",

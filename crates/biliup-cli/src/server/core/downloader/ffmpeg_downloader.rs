@@ -339,7 +339,11 @@ impl FfmpegDownloader {
         let args = self.build_ffmpeg_args_internal_segment(&download_config);
         let output_pattern = format!(
             "{}.{}.part",
-            download_config.recorder.filename_template(),
+            crate::server::common::util::template_in(
+                &download_config.output_dir,
+                &download_config.recorder.filename_template(),
+            )
+            .display(),
             download_config.suffix
         );
 
@@ -388,10 +392,12 @@ impl FfmpegDownloader {
                 line = stdout_lines.next_line(), if stdout_open => {
                     match line.change_context(AppError::Unknown)? {
                         Some(line) => {
-                            let file_path = PathBuf::from(line.trim());
-                            if file_path.as_os_str().is_empty() {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
                                 continue;
                             }
+                            // FFmpeg flat segment lists report the basename, not the output directory.
+                            let file_path = download_config.output_dir.join(trimmed);
                             let expected_final = strip_part_suffix(&file_path);
                             if started_paths.contains(&expected_final) {
                                 complete_internal_segment(
@@ -610,10 +616,9 @@ impl FfmpegDownloader {
         let mut handle = self.process_handle.write().await;
         if let Some(child) = &mut *handle {
             child.kill().await.change_context(AppError::Unknown)?;
-            Ok(())
-        } else {
-            Err(AppError::Custom("Process handle not found".to_string()).into())
         }
+        // 断流后的复检阶段没有 FFmpeg 子进程；取消原任务就足够了。
+        Ok(())
     }
 }
 
@@ -1012,6 +1017,60 @@ mod tests {
 
     fn internal() -> FfmpegDownloader {
         FfmpegDownloader::new(Vec::new(), DownloaderType::FfmpegInternal)
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_publishes_once_in_the_configured_recording_dir() {
+        if !tools::ffmpeg_status().await.available {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.flv");
+        let output = dir.path().join("media 100%");
+        std::fs::create_dir(&output).unwrap();
+        assert!(
+            tools::ffmpeg_command()
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=32x32:duration=0.3",
+                    "-c:v",
+                    "flv"
+                ])
+                .arg(&src)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        for (downloader, name) in [(internal(), "internal"), (external(), "external")] {
+            let mut cfg = config(None, None);
+            cfg.url = src.to_string_lossy().into_owned();
+            cfg.output_dir = output.clone();
+            cfg.recorder.filename_prefix = Some(name.into());
+            let mut published = Vec::new();
+            downloader
+                .download(
+                    Box::new(|event| {
+                        if let SegmentEvent::Segment(s) = event {
+                            published.push(s.prev_file_path);
+                        }
+                    }),
+                    cfg,
+                )
+                .await
+                .unwrap();
+            let expected = output.join(format!("{name}.flv"));
+            assert_eq!(published, [expected.clone()]);
+            assert!(expected.metadata().unwrap().len() > 100);
+            downloader
+                .stop()
+                .await
+                .expect("复检时没有子进程，停止也应成功");
+        }
     }
 
     #[test]
