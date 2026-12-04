@@ -22,6 +22,8 @@ export interface SessionSummary {
   /** 时间轴长度（毫秒）。列表里正在写的分段不算；详情按已写入的内容算到最新 */
   duration_ms: number
   segment_count: number
+  published?: boolean
+  playback: { local: boolean; archive: string | null; part: number | null }
   poster_ms: number | null
   /** 只算写完的分段 */
   bytes: number
@@ -46,6 +48,8 @@ export interface SegmentView {
   bytes: number | null
   gap_before_ms: number
   file_name: string
+  archive?: string | null
+  part?: number | null
   has_danmaku: boolean
 }
 
@@ -173,7 +177,18 @@ export interface KeyframeList {
   truncated: boolean
 }
 
+export function sessionPlaybackHref(id: number, atMs?: number) {
+  const params = new URLSearchParams({ session: String(id) })
+  if (atMs !== undefined) params.set('t', String(Math.max(0, Math.round(atMs))))
+  return `/replay?${params}`
+}
+
 export const sessionUrl = (id: number) => `/v1/sessions/${id}`
+
+/** The file and XML previews resolve the segment on its source, including in a group view. */
+export function sessionSegmentMediaPath(session: number, segment: SegmentView, kind: 'file' | 'danmaku') {
+  return `/v1/editor/sessions/${session}/media/recording-${segment.source_session_id ?? session}-${segment.id}/${kind}`
+}
 
 /** 删除场次历史及其工作台记录；原始录像、切片和合成文件保留。 */
 export async function deleteSession(id: number): Promise<void> {
@@ -205,6 +220,10 @@ export function segmentEnd(segment: SegmentView): number {
   return segment.end_ms ?? segment.start_ms
 }
 
+export function isPlayableSegment(s: SegmentView): boolean {
+  return isReadable(s) && segmentEnd(s) > s.start_ms
+}
+
 /** B 站 hls_fmp4 这类分片 MP4 录像：DVR 回看接口返回 415 */
 export function isFragmentedMp4(segment: SegmentView): boolean {
   return segment.container === 'mp4'
@@ -212,7 +231,7 @@ export function isFragmentedMp4(segment: SegmentView): boolean {
 
 /** 场次里有没有能播的内容（至少一个可读分段有长度） */
 export function hasPlayableMedia(detail: SessionDetail): boolean {
-  return detail.segments.some((s) => isReadable(s) && segmentEnd(s) > s.start_ms)
+  return detail.segments.some(isPlayableSegment)
 }
 
 /** `t` 落在哪个分段里（含首尾）；落在缺口里返回 null */

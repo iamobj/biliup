@@ -9,7 +9,7 @@ use crate::server::workbench::dvr::{self, OpenError};
 use crate::server::workbench::store::{
     self, DeleteSessionOutcome, SegmentRow, SegmentState, SessionListRow,
 };
-use crate::server::workbench::{live, segment_index, session_groups, session_keyframes};
+use crate::server::workbench::{live, segment_index_for, session_groups, session_keyframes};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -42,6 +42,13 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "场次不存在").into_response()
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PlaybackOptions {
+    pub local: bool,
+    pub archive: Option<String>,
+    pub part: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SessionSummary {
     pub id: i64,
@@ -63,6 +70,8 @@ pub struct SessionSummary {
     /// 写完的分段；详情接口按已写入的内容算到最新。
     pub duration_ms: i64,
     pub segment_count: i64,
+    pub published: bool,
+    pub playback: PlaybackOptions,
     pub poster_ms: Option<i64>,
     /// 可读分段的字节数，只算写完的分段。
     pub bytes: i64,
@@ -84,6 +93,8 @@ impl From<SessionListRow> for SessionSummary {
             retain_until: row.retain_until,
             duration_ms: row.end_ms,
             segment_count: row.segment_count,
+            published: false,
+            playback: PlaybackOptions::default(),
             poster_ms: row.poster_ms,
             bytes: row.bytes,
         }
@@ -104,6 +115,76 @@ async fn summary(pool: &ConnectionPool, row: SessionListRow) -> sqlx::Result<Ses
     .fetch_optional(pool)
     .await?;
     Ok(view)
+}
+
+/// Resolve playback destinations for the visible page in one indexed query. Retention may
+/// leave a publication receipt but no file; files can also disappear outside biliup.
+async fn list_playback(pool: &ConnectionPool, items: &mut [SessionSummary]) -> sqlx::Result<()> {
+    use std::collections::{BTreeSet, HashMap};
+    let sources: BTreeSet<_> = items
+        .iter()
+        .flat_map(|s| s.source_session_ids.iter().copied())
+        .collect();
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let sources = Vec::from_iter(sources);
+    let receipts = store::playback_receipts(pool, &sources).await?;
+    let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT s.session_id,s.id,s.path,s.state,s.end_ms>s.start_ms FROM segments s WHERE s.session_id IN (",
+    );
+    let mut args = sql.separated(",");
+    for id in sources {
+        args.push_bind(id);
+    }
+    sql.push(") ORDER BY s.session_id,s.start_ms,s.id");
+    let rows = sql
+        .build_query_as::<(i64, i64, String, String, Option<bool>)>()
+        .fetch_all(pool)
+        .await?;
+    let mut by_source = HashMap::<i64, PlaybackOptions>::new();
+    for (source, id, path, state, has_duration) in rows {
+        let options = by_source.entry(source).or_default();
+        if options.archive.is_none()
+            && let Some((archive, part)) = receipts.get(&id)
+        {
+            options.archive = Some(archive.clone());
+            options.part = *part;
+        }
+        if options.local {
+            continue;
+        } // No need to stat the rest of a playable source.
+        options.local = match state.as_str() {
+            "finished" | "pending_delete" if has_duration == Some(true) => {
+                local_media_len(std::path::Path::new(&path))
+                    .await
+                    .is_some_and(|n| n > 0)
+            }
+            "recording" => {
+                if let Some(row) = store::segment(pool, id).await? {
+                    segment_view(row, true).await.playable()
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+    }
+    for item in items {
+        for source in item
+            .source_session_ids
+            .iter()
+            .filter_map(|id| by_source.get(id))
+        {
+            item.playback.local |= source.local;
+            if item.playback.archive.is_none() && source.archive.is_some() {
+                item.published |= source.archive.is_some();
+                item.playback.archive.clone_from(&source.archive);
+                item.playback.part = source.part;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -157,6 +238,9 @@ pub async fn list_sessions(
                     Err(e) => return internal(e),
                 }
             }
+            if let Err(e) = list_playback(&pool, &mut items).await {
+                return internal(e);
+            }
             Json(SessionPage {
                 items,
                 total,
@@ -187,6 +271,8 @@ pub struct SegmentView {
     /// 文件名（不含目录）。
     pub file_name: String,
     pub has_danmaku: bool,
+    pub archive: Option<String>,
+    pub part: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,26 +297,52 @@ pub struct SessionDetail {
 /// 回看流只从盘上的关键帧起播（`from` 超过它就退到盘上最后一个关键帧），两边必须一致：
 /// 盘上没有关键帧就是 0（还不能播）；有就一定大于 0。缓存覆盖的字节还没全部落盘时，盘上最后一个关键帧
 /// 之后那一截按字节在它和缓存末尾之间线性估计，只用来画可播范围，起播位置仍然落在盘上的关键帧。
-/// `index` 是 [`segment_index`] 的结果，里面的关键帧已经只剩落了盘的。
+/// `index` 是 [`segment_index_for`] 的结果，里面的关键帧已经只剩落了盘的。
 use crate::server::workbench::{preview_danmaku_path, readable_ms};
 
-async fn segment_view(row: SegmentRow) -> SegmentView {
+async fn local_media_len(path: &std::path::Path) -> Option<u64> {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+}
+
+impl SegmentView {
+    fn playable(&self) -> bool {
+        matches!(self.state, "recording" | "finished" | "pending_delete")
+            && self.end_ms.is_some_and(|end| end > self.start_ms)
+    }
+}
+
+async fn segment_view(row: SegmentRow, cached_only: bool) -> SegmentView {
     let path = std::path::PathBuf::from(&row.path);
     let has_danmaku = preview_danmaku_path(&row).await.is_some();
     let (mut end_ms, mut bytes) = (row.end_ms, row.bytes);
+    let mut state = row.state.as_str();
     if row.state == SegmentState::Recording {
-        let index = segment_index(&row).await;
-        let on_disk = tokio::fs::metadata(&path).await.ok().map(|m| m.len());
+        let index = segment_index_for(&row, cached_only).await;
+        let on_disk = local_media_len(&path).await;
+        end_ms = Some(row.start_ms);
         if let (Ok(index), Some(len)) = (index, on_disk) {
             end_ms = Some(row.start_ms + readable_ms(&index, len));
         }
         bytes = on_disk.map(|len| len as i64);
+    } else if matches!(
+        row.state,
+        SegmentState::Finished | SegmentState::PendingDelete
+    ) {
+        match local_media_len(&path).await {
+            None => state = "missing",
+            Some(0) => end_ms = Some(row.start_ms),
+            Some(_) => (),
+        }
     }
     SegmentView {
         id: row.id,
         source_session_id: row.session_id,
         container: row.container,
-        state: row.state.as_str(),
+        state,
         start_ms: row.start_ms,
         end_ms,
         bytes,
@@ -240,11 +352,17 @@ async fn segment_view(row: SegmentRow) -> SegmentView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         has_danmaku,
+        archive: None,
+        part: None,
     }
 }
 
 /// `GET /v1/sessions/{id}`
-pub async fn get_session(State(pool): State<ConnectionPool>, Path(id): Path<i64>) -> Response {
+pub async fn get_session(
+    State(pool): State<ConnectionPool>,
+    Path(id): Path<i64>,
+    Query(query): Query<MediaQuery>,
+) -> Response {
     let summary = match store::session_summary(&pool, id).await {
         Ok(Some(row)) => match summary(&pool, row).await {
             Ok(row) => row,
@@ -259,7 +377,17 @@ pub async fn get_session(State(pool): State<ConnectionPool>, Path(id): Path<i64>
     };
     let mut segments = Vec::with_capacity(rows.len());
     for row in rows {
-        segments.push(segment_view(row).await);
+        segments.push(segment_view(row, query.cached_only).await);
+    }
+    let pubs = match store::playback_receipts(&pool, &summary.source_session_ids).await {
+        Ok(rows) => rows,
+        Err(e) => return internal(e),
+    };
+    for segment in &mut segments {
+        if let Some((a, p)) = pubs.get(&segment.id) {
+            segment.archive = Some(a.clone());
+            segment.part = *p;
+        }
     }
     let gaps = segments
         .iter()
@@ -270,6 +398,13 @@ pub async fn get_session(State(pool): State<ConnectionPool>, Path(id): Path<i64>
         })
         .collect();
     let mut summary = summary;
+    let receipt = segments.iter().find(|s| s.archive.is_some());
+    summary.published = receipt.is_some();
+    summary.playback = PlaybackOptions {
+        local: segments.iter().any(SegmentView::playable),
+        archive: receipt.and_then(|s| s.archive.clone()),
+        part: receipt.and_then(|s| s.part),
+    };
     if let Some(end) = segments
         .iter()
         .filter(|s| matches!(s.state, "recording" | "finished" | "pending_delete"))
@@ -400,6 +535,9 @@ pub async fn get_session_keyframes(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct MediaQuery {
+    /// Lightweight playback uses an existing index and ends the response at the segment boundary.
+    #[serde(default)]
+    pub cached_only: bool,
     /// 场次时间（毫秒）；从不晚于它的最近关键帧起播。缺省 0。
     pub from: Option<i64>,
 }
@@ -425,9 +563,19 @@ async fn media_response(
     limit: &Arc<Semaphore>,
 ) -> Response {
     let from = query.from.unwrap_or(0).max(0);
-    let dvr = match dvr::open(pool, id, from).await {
+    let dvr = match dvr::open(pool, id, from, query.cached_only).await {
         Ok(dvr) => dvr,
         Err(OpenError::NotFound) => return not_found(),
+        Err(OpenError::Io(error))
+            if query.cached_only && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return (StatusCode::NOT_FOUND, "找不到该分段的录像文件").into_response();
+        }
+        Err(OpenError::Io(error))
+            if query.cached_only && error.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            return (StatusCode::CONFLICT, error.to_string()).into_response();
+        }
         Err(e @ OpenError::NoMedia) => {
             return (StatusCode::NOT_FOUND, e.to_string()).into_response();
         }
@@ -1045,6 +1193,13 @@ mod tests {
         }
 
         file.write_all(&flv.bytes[written..]).unwrap();
+        let playback_detail = format!("{detail_uri}?cached_only=true");
+        let detail = json(get_as(&f.app, Some(&viewer), &playback_detail).await).await;
+        assert_eq!(end_ms(&detail), 3965);
+        let playback_media = format!("{}&cached_only=true", media_uri(1500));
+        let response = get_as(&f.app, Some(&viewer), &playback_media).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["X-Dvr-Start-Ms"], "1000");
         let detail = json(get_as(&f.app, Some(&viewer), &detail_uri).await).await;
         assert_eq!(end_ms(&detail), 3965, "缓存覆盖的都落盘了：按内容时长");
         drop((file_tap, tap));
